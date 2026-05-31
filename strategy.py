@@ -1,22 +1,21 @@
 """
-Parabola vertex strategy.
+Parabola vertex strategy — v2.
 
-Uses a rolling window of recent prices, fits a quadratic y = a*t^2 + b*t + c,
-and signals:
-  BUY  — vertex is a minimum (a > 0) AND price has bounced above vertex
-  SELL — vertex is a maximum (a < 0) AND price has dropped below vertex
-
-Additional guards:
-  - Minimum window size before signalling
-  - Cooldown between trades
-  - Only trade within a configured price range (max_move_pct)
+Improvements over v1:
+  1. Savitzky-Golay smoothing before fit (kills tick noise, preserves shape)
+  2. Dual-window trend filter: short window for signal, long window for trend
+     direction — only buy dips in uptrend/neutral, only sell peaks in downtrend/neutral
+  3. Volume confirmation: entry only when current volume spike ≥ threshold vs rolling avg
+  4. Confidence score (R²) returned so caller can size positions proportionally
+  5. Price-distance cooldown: must move ≥ min_price_move_pct from last trade price
+     in addition to time-based cooldown
 """
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
 
 import numpy as np
+from scipy.signal import savgol_filter
 
 
 class Signal(Enum):
@@ -27,88 +26,180 @@ class Signal(Enum):
 
 @dataclass
 class StrategyConfig:
-    window: int = 30          # number of price ticks for parabola fit
-    min_window: int = 15      # min ticks before we trust a fit
-    cooldown_s: float = 5.0   # seconds between any two signals
-    min_r2: float = 0.70      # minimum R² for parabola to be "good"
-    bounce_pct: float = 0.005 # price must bounce ≥0.05% from vertex to confirm
-    max_move_pct: float = 0.03 # ignore moves >3% (likely news spike, not parabola)
-    curvature_min: float = 1e-8  # |a| must be at least this to count
+    # Parabola fit
+    window: int = 30            # short window — ticks for entry signal
+    long_window: int = 90       # long window — ticks for trend direction
+    min_window: int = 20        # min ticks before we trust any fit
+    min_r2: float = 0.72        # min R² on smoothed prices for entry signal
+    curvature_min: float = 1e-8
+
+    # Savitzky-Golay smoothing
+    sg_window: int = 9          # must be odd; reduced to fit short windows
+    sg_poly: int = 3
+
+    # Entry confirmation
+    bounce_pct: float = 0.0004  # price must bounce ≥0.04% from vertex
+    max_move_pct: float = 0.025 # reject if range > 2.5% (news spike)
+
+    # Cooldowns
+    cooldown_s: float = 5.0
+    min_price_move_pct: float = 0.001   # must be ≥0.1% from last trade price
+
+    # Volume confirmation
+    use_volume: bool = True
+    volume_window: int = 60     # ticks to compute rolling avg volume
+    volume_spike_ratio: float = 1.3  # current vol must be ≥ 1.3× avg
+
+    # Risk exits (used by main loop, stored here for cohesion)
+    stop_loss_pct: float = 0.003    # -0.3% from entry → force sell
+    take_profit_pct: float = 0.005  # +0.5% from entry → force sell
+    max_hold_s: float = 90.0        # seconds before forced exit
 
 
 class ParabolaStrategy:
     def __init__(self, config: StrategyConfig | None = None):
         self.cfg = config or StrategyConfig()
         self._last_signal_ts: float = 0.0
-        self._last_signal: Signal = Signal.HOLD
+        self._last_trade_price: float | None = None
 
-    def _fit(self, prices: list[float]) -> tuple[float, float, float, float]:
-        """Fit quadratic to prices. Returns (a, b, c, r2)."""
+    # ── Internal helpers ────────────────────────────────────────────────────
+
+    def _smooth(self, prices: list[float]) -> np.ndarray:
+        arr = np.array(prices, dtype=float)
+        wl = self.cfg.sg_window
+        # sg window must be odd and ≤ len(arr)
+        wl = min(wl, len(arr))
+        if wl % 2 == 0:
+            wl -= 1
+        if wl < self.cfg.sg_poly + 2:
+            return arr
+        return savgol_filter(arr, window_length=wl, polyorder=self.cfg.sg_poly)
+
+    def _fit_quadratic(self, prices: np.ndarray) -> tuple[float, float, float, float]:
+        """Returns (a, b, c, r2) for y = a*t² + b*t + c."""
         n = len(prices)
         t = np.arange(n, dtype=float)
         coeffs = np.polyfit(t, prices, 2)
         a, b, c = coeffs
         fitted = np.polyval(coeffs, t)
-        ss_res = np.sum((np.array(prices) - fitted) ** 2)
-        ss_tot = np.sum((np.array(prices) - np.mean(prices)) ** 2)
-        r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
-        return a, b, c, r2
+        ss_res = np.sum((prices - fitted) ** 2)
+        ss_tot = np.sum((prices - prices.mean()) ** 2)
+        r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+        return float(a), float(b), float(c), r2
+
+    def _trend_slope(self, snapshot: list[dict]) -> float:
+        """Linear slope of smoothed prices over the long window. Positive = uptrend."""
+        n = min(self.cfg.long_window, len(snapshot))
+        if n < 10:
+            return 0.0
+        raw = [p["price"] for p in snapshot[-n:]]
+        smoothed = self._smooth(raw)
+        t = np.arange(len(smoothed), dtype=float)
+        slope = float(np.polyfit(t, smoothed, 1)[0])
+        return slope
+
+    def _volume_ok(self, snapshot: list[dict]) -> bool:
+        if not self.cfg.use_volume:
+            return True
+        n = self.cfg.volume_window
+        if len(snapshot) < n + 1:
+            return True  # not enough history — don't block
+        vols = [p.get("volume", 0.0) for p in snapshot]
+        recent = vols[-1]
+        avg = float(np.mean(vols[-(n + 1):-1])) if n > 0 else 0.0
+        if avg < 1e-12:
+            return True
+        return (recent / avg) >= self.cfg.volume_spike_ratio
+
+    # ── Public API ──────────────────────────────────────────────────────────
+
+    def notify_trade(self, price: float):
+        """Call after every executed trade so cooldown resets correctly."""
+        self._last_signal_ts = 0.0   # signal ts reset happens in evaluate
+        self._last_trade_price = price
 
     def evaluate(self, snapshot: list[dict], now: float) -> tuple[Signal, dict]:
         """
-        snapshot: list of {"price": float, "ts": float} newest-last
-        Returns (Signal, info_dict)
+        snapshot: list of {"price": float, "volume": float, "ts": float}, newest-last
+        Returns (Signal, info_dict).
+        info_dict always contains "confidence" (0–1) for position sizing.
         """
-        info = {}
+        info: dict = {"confidence": 0.0}
+
         if len(snapshot) < self.cfg.min_window:
-            return Signal.HOLD, {"reason": "not enough data"}
+            return Signal.HOLD, {**info, "reason": "not enough data"}
 
+        # ── Trend filter (long window) ───────────────────────────────────
+        trend_slope = self._trend_slope(snapshot)
+        info["trend_slope"] = trend_slope
+
+        # ── Short window — entry signal ─────────────────────────────────
         window = snapshot[-self.cfg.window:]
-        prices = [p["price"] for p in window]
-        current_price = prices[-1]
+        raw_prices = [p["price"] for p in window]
+        current_price = raw_prices[-1]
 
-        # Sanity: reject extreme moves
-        price_range = (max(prices) - min(prices)) / min(prices)
+        price_range = (max(raw_prices) - min(raw_prices)) / min(raw_prices)
         if price_range > self.cfg.max_move_pct:
-            return Signal.HOLD, {"reason": f"move too large: {price_range:.3%}"}
+            return Signal.HOLD, {**info, "reason": f"spike: {price_range:.3%}"}
 
-        a, b, c, r2 = self._fit(prices)
+        smoothed = self._smooth(raw_prices)
+        a, b, c, r2 = self._fit_quadratic(smoothed)
         info.update({"a": a, "b": b, "c": c, "r2": r2})
 
         if r2 < self.cfg.min_r2:
-            return Signal.HOLD, {**info, "reason": f"poor fit r2={r2:.3f}"}
-
+            return Signal.HOLD, {**info, "reason": f"poor fit r²={r2:.3f}"}
         if abs(a) < self.cfg.curvature_min:
-            return Signal.HOLD, {**info, "reason": "flat parabola"}
+            return Signal.HOLD, {**info, "reason": "flat"}
 
-        # Vertex index and value
         n = len(window)
         t_vertex = -b / (2 * a)
-        vertex_price = a * t_vertex**2 + b * t_vertex + c
-        info["vertex_price"] = vertex_price
-        info["t_vertex"] = t_vertex
+        vertex_price = float(a * t_vertex**2 + b * t_vertex + c)
+        info.update({"vertex_price": vertex_price, "t_vertex": t_vertex})
 
-        cooldown_ok = (now - self._last_signal_ts) >= self.cfg.cooldown_s
+        # ── Cooldowns ───────────────────────────────────────────────────
+        time_ok = (now - self._last_signal_ts) >= self.cfg.cooldown_s
+        price_ok = True
+        if self._last_trade_price is not None:
+            move = abs(current_price - self._last_trade_price) / self._last_trade_price
+            price_ok = move >= self.cfg.min_price_move_pct
+            info["price_move"] = move
 
+        if not (time_ok and price_ok):
+            return Signal.HOLD, {**info, "reason": "cooldown"}
+
+        # ── Volume ──────────────────────────────────────────────────────
+        vol_ok = self._volume_ok(snapshot)
+        info["volume_ok"] = vol_ok
+        if not vol_ok:
+            return Signal.HOLD, {**info, "reason": "low volume"}
+
+        # Confidence = R² (used by caller for position sizing)
+        confidence = max(0.0, min(1.0, r2))
+        info["confidence"] = confidence
+
+        # ── Signal logic ────────────────────────────────────────────────
         if a > self.cfg.curvature_min:
-            # Upward parabola → minimum → potential BUY
-            # Confirm: vertex is in the past and price has bounced up
-            if t_vertex < n - 1:  # vertex already passed
-                bounce = (current_price - vertex_price) / vertex_price
+            # Upward parabola → dip vertex → BUY
+            # Only buy if trend is not strongly bearish
+            if trend_slope < -0.10:
+                return Signal.HOLD, {**info, "reason": "downtrend — skip dip buy"}
+            if t_vertex < n - 1:
+                bounce = (current_price - vertex_price) / (vertex_price + 1e-12)
                 info["bounce"] = bounce
-                if bounce >= self.cfg.bounce_pct and cooldown_ok:
+                if bounce >= self.cfg.bounce_pct:
                     self._last_signal_ts = now
-                    self._last_signal = Signal.BUY
-                    return Signal.BUY, {**info, "reason": "parabola min confirmed"}
+                    return Signal.BUY, {**info, "reason": "parabola dip confirmed"}
 
         elif a < -self.cfg.curvature_min:
-            # Downward parabola → maximum → potential SELL
+            # Downward parabola → peak vertex → SELL
+            # Only sell peak if trend is not strongly bullish
+            if trend_slope > 0.10:
+                return Signal.HOLD, {**info, "reason": "uptrend — skip peak sell"}
             if t_vertex < n - 1:
-                drop = (vertex_price - current_price) / vertex_price
+                drop = (vertex_price - current_price) / (vertex_price + 1e-12)
                 info["drop"] = drop
-                if drop >= self.cfg.bounce_pct and cooldown_ok:
+                if drop >= self.cfg.bounce_pct:
                     self._last_signal_ts = now
-                    self._last_signal = Signal.SELL
-                    return Signal.SELL, {**info, "reason": "parabola max confirmed"}
+                    return Signal.SELL, {**info, "reason": "parabola peak confirmed"}
 
         return Signal.HOLD, {**info, "reason": "no signal"}

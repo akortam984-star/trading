@@ -1,11 +1,13 @@
 """
 Simulated portfolio: tracks cash, positions, and trade history.
+Supports confidence-based position sizing and risk exits (stop-loss,
+take-profit, max hold time).
 All trades logged to data/trades.jsonl and a human-readable data/summary.txt.
 """
 
 import json
 import os
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from typing import Optional
 
@@ -15,17 +17,19 @@ class Trade:
     symbol: str
     side: str          # "BUY" | "SELL"
     price: float
-    qty: float         # in crypto units
+    qty: float
     usd_value: float
-    ts: float          # epoch seconds
-    pnl: float = 0.0   # realized P&L on this trade (SELL only)
+    ts: float
+    pnl: float = 0.0
+    exit_reason: str = ""   # "signal" | "stop_loss" | "take_profit" | "max_hold"
 
 
 @dataclass
 class Position:
     symbol: str
     qty: float = 0.0
-    avg_cost: float = 0.0  # average entry price (USD)
+    avg_cost: float = 0.0
+    entry_ts: float = 0.0   # epoch seconds of last buy
 
 
 class Portfolio:
@@ -44,18 +48,24 @@ class Portfolio:
             self.positions[symbol] = Position(symbol=symbol)
         return self.positions[symbol]
 
-    def buy(self, symbol: str, price: float, ts: float) -> Optional[Trade]:
-        """Use all available cash to buy."""
+    def buy(self, symbol: str, price: float, ts: float,
+            confidence: float = 1.0) -> Optional[Trade]:
+        """
+        Buy using confidence-scaled cash.
+        confidence ∈ [0, 1] — fraction of available cash to deploy.
+        Minimum deploy is $1 to avoid dust.
+        """
         if self.cash < 1.0:
             return None
-        usd_to_spend = self.cash
+        usd_to_spend = max(1.0, self.cash * confidence)
+        usd_to_spend = min(usd_to_spend, self.cash)
         qty = usd_to_spend / price
         pos = self._get_position(symbol)
 
-        # Update avg cost
         total_qty = pos.qty + qty
         pos.avg_cost = (pos.qty * pos.avg_cost + qty * price) / total_qty
         pos.qty = total_qty
+        pos.entry_ts = ts
         self.cash -= usd_to_spend
 
         trade = Trade(symbol=symbol, side="BUY", price=price, qty=qty,
@@ -63,7 +73,8 @@ class Portfolio:
         self._record(trade)
         return trade
 
-    def sell(self, symbol: str, price: float, ts: float) -> Optional[Trade]:
+    def sell(self, symbol: str, price: float, ts: float,
+             exit_reason: str = "signal") -> Optional[Trade]:
         """Sell entire position."""
         pos = self._get_position(symbol)
         if pos.qty <= 0:
@@ -74,11 +85,32 @@ class Portfolio:
         self.cash += usd_received
         pos.qty = 0.0
         pos.avg_cost = 0.0
+        pos.entry_ts = 0.0
 
         trade = Trade(symbol=symbol, side="SELL", price=price, qty=qty,
-                      usd_value=usd_received, ts=ts, pnl=pnl)
+                      usd_value=usd_received, ts=ts, pnl=pnl,
+                      exit_reason=exit_reason)
         self._record(trade)
         return trade
+
+    def check_exits(self, symbol: str, current_price: float, now: float,
+                    stop_loss_pct: float, take_profit_pct: float,
+                    max_hold_s: float) -> Optional[str]:
+        """
+        Returns exit reason string if a risk condition is triggered, else None.
+        Reasons: "stop_loss" | "take_profit" | "max_hold"
+        """
+        pos = self.positions.get(symbol)
+        if not pos or pos.qty <= 0 or pos.avg_cost <= 0:
+            return None
+        ret = (current_price - pos.avg_cost) / pos.avg_cost
+        if ret <= -stop_loss_pct:
+            return "stop_loss"
+        if ret >= take_profit_pct:
+            return "take_profit"
+        if pos.entry_ts > 0 and (now - pos.entry_ts) >= max_hold_s:
+            return "max_hold"
+        return None
 
     def _record(self, trade: Trade):
         self.trades.append(trade)
@@ -101,28 +133,47 @@ class Portfolio:
     def realized_pnl(self) -> float:
         return sum(t.pnl for t in self.trades if t.side == "SELL")
 
-    def flush_summary(self, current_prices: dict[str, float]):
+    def win_rate(self) -> float:
+        sells = [t for t in self.trades if t.side == "SELL"]
+        if not sells:
+            return 0.0
+        return sum(1 for t in sells if t.pnl > 0) / len(sells)
+
+    def flush_summary(self, current_prices: dict[str, float]) -> str:
         tv = self.total_value(current_prices)
         realized = self.realized_pnl()
+        sells = [t for t in self.trades if t.side == "SELL"]
+        exit_counts: dict[str, int] = {}
+        for t in sells:
+            exit_counts[t.exit_reason] = exit_counts.get(t.exit_reason, 0) + 1
+
         lines = [
-            "=" * 50,
+            "=" * 55,
             f"  PORTFOLIO SUMMARY  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            "=" * 50,
+            "=" * 55,
             f"  Starting capital : ${self.initial_cash:.2f}",
             f"  Cash             : ${self.cash:.4f}",
             f"  Total value      : ${tv:.4f}",
             f"  Realized P&L     : ${realized:+.4f}",
             f"  Total return     : {(tv - self.initial_cash) / self.initial_cash:+.2%}",
+            f"  Win rate         : {self.win_rate():.1%}  ({len(sells)} closed trades)",
             "",
-            "  Positions:",
+            "  Exit breakdown:",
         ]
+        for reason, count in sorted(exit_counts.items()):
+            lines.append(f"    {reason:<14}: {count}")
+        lines.append("")
+        lines.append("  Positions:")
         for sym, pos in self.positions.items():
             if pos.qty > 0:
                 cp = current_prices.get(sym, 0)
                 upnl = self.unrealized_pnl(sym, cp)
-                lines.append(f"    {sym.upper()}: {pos.qty:.6f} @ avg ${pos.avg_cost:.2f}  "
-                              f"(unrealized: ${upnl:+.4f})")
-        lines += ["", f"  Total trades: {len(self.trades)}", "=" * 50, ""]
+                ret_pct = (cp - pos.avg_cost) / pos.avg_cost if pos.avg_cost else 0
+                lines.append(
+                    f"    {sym.upper()}: {pos.qty:.6f} @ avg ${pos.avg_cost:.2f}  "
+                    f"cur=${cp:.2f} ({ret_pct:+.3%})  unrealized=${upnl:+.4f}"
+                )
+        lines += ["", f"  Total trades: {len(self.trades)}", "=" * 55, ""]
         text = "\n".join(lines)
         with open(self._summary_file, "w") as f:
             f.write(text)

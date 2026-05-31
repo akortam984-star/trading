@@ -1,22 +1,21 @@
 """
 Real-time price feed via Binance public WebSocket.
-Streams trade prices for a given symbol at sub-second resolution.
+Streams trade prices + volumes for a given symbol at sub-second resolution.
 """
 
 import json
 import threading
 import time
 from collections import deque
-from datetime import datetime
 
 import websocket
 
 
 class PriceFeed:
-    def __init__(self, symbol="ethusdt", max_history=300):
+    def __init__(self, symbol="ethusdt", max_history=600):
         self.symbol = symbol.lower()
         self.max_history = max_history
-        # Each entry: {"price": float, "ts": float (epoch seconds)}
+        # Each entry: {"price": float, "volume": float, "ts": float}
         self.prices: deque = deque(maxlen=max_history)
         self._ws = None
         self._thread = None
@@ -28,10 +27,11 @@ class PriceFeed:
     def _on_message(self, ws, message):
         data = json.loads(message)
         price = float(data["p"])
-        ts = float(data["T"]) / 1000.0  # ms → seconds
+        volume = float(data["q"])          # trade quantity in base asset
+        ts = float(data["T"]) / 1000.0    # ms → seconds
         with self._lock:
             self.last_price = price
-            self.prices.append({"price": price, "ts": ts})
+            self.prices.append({"price": price, "volume": volume, "ts": ts})
         if self.on_price:
             self.on_price(price, ts)
 
