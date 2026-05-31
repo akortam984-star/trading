@@ -1,0 +1,4 @@
+websocket-client>=1.6.0
+numpy>=1.24.0
+requests>=2.31.0
+colorama>=0.4.6
