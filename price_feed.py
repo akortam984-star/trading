@@ -14,8 +14,11 @@ import time
 from collections import deque
 from datetime import datetime
 
+import urllib3
 import requests
 import websocket
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _SSL = {"cert_reqs": __import__("ssl").CERT_NONE}
 
@@ -151,7 +154,7 @@ class _CoinbaseFeed:
 class _CoinGeckoFeed:
     NAME     = "CoinGecko"
     BASE_URL = "https://api.coingecko.com/api/v3/simple/price"
-    INTERVAL = 2.0   # seconds between polls (free tier: ~30 req/min)
+    INTERVAL = 1.5   # seconds between polls (free tier: ~30 req/min)
 
     # Map base symbol → CoinGecko coin id
     COIN_IDS = {"eth": "ethereum", "btc": "bitcoin", "sol": "solana"}
@@ -255,8 +258,8 @@ class PriceFeed:
             t = threading.Thread(target=feed.run, daemon=True)
             t.start()
 
-            # Give it up to 6s to deliver at least one tick
-            deadline = time.time() + 6
+            # Give it up to 10s to deliver at least one tick
+            deadline = time.time() + 10
             while time.time() < deadline and self._running:
                 with self._lock:
                     got_tick = len(self.prices) > ticks_before

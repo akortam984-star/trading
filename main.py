@@ -118,11 +118,17 @@ def main():
 
     feed.start()
 
-    print("Waiting for price data...", end="", flush=True)
-    while len(feed.get_snapshot()) < cfg.min_window:
-        time.sleep(0.2)
-        print(".", end="", flush=True)
-    print(f" ready at {fmt_price(feed.last_price)}\n")
+    print(f"Collecting {cfg.min_window} price ticks to warm up strategy...")
+    last_report = 0
+    while True:
+        n = len(feed.get_snapshot())
+        if n >= cfg.min_window:
+            break
+        if n != last_report:
+            print(f"  {n}/{cfg.min_window} ticks", end="\r", flush=True)
+            last_report = n
+        time.sleep(0.3)
+    print(f"  {cfg.min_window}/{cfg.min_window} ticks — ready at {fmt_price(feed.last_price)}\n")
 
     last_eval = 0.0
     last_summary = time.time()
