@@ -4,6 +4,7 @@ Streams trade prices + volumes for a given symbol at sub-second resolution.
 """
 
 import json
+import ssl
 import threading
 import time
 from collections import deque
@@ -57,7 +58,11 @@ class PriceFeed:
             on_close=self._on_close,
             on_open=self._on_open,
         )
-        self._ws.run_forever(ping_interval=20, ping_timeout=10)
+        self._ws.run_forever(
+            ping_interval=20,
+            ping_timeout=10,
+            sslopt={"cert_reqs": ssl.CERT_NONE},
+        )
 
     def start(self):
         self._running = True
