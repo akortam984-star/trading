@@ -258,8 +258,8 @@ class PriceFeed:
             t = threading.Thread(target=feed.run, daemon=True)
             t.start()
 
-            # Give it up to 10s to deliver at least one tick
-            deadline = time.time() + 10
+            # WebSocket sources can take 20s before first trade tick
+            deadline = time.time() + 20
             while time.time() < deadline and self._running:
                 with self._lock:
                     got_tick = len(self.prices) > ticks_before
