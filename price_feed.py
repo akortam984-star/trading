@@ -78,7 +78,8 @@ class _KrakenFeed:
             on_error=self._on_error,
             on_close=self._on_close,
         )
-        self._ws.run_forever(ping_interval=20, ping_timeout=10,
+        # ping every 9s — Kraken heartbeats every ~10s, this keeps NAT alive
+        self._ws.run_forever(ping_interval=9, ping_timeout=5,
                              sslopt=_SSL)
 
     def stop(self):
@@ -240,13 +241,16 @@ class PriceFeed:
         coinbase_sym = f"{self.base_symbol.upper()}-USD"
 
         sources = [
-            ("Kraken",   lambda: _KrakenFeed(kraken_sym,
-                                              self._on_tick, self._on_connect, self._on_fail)),
-            ("Coinbase", lambda: _CoinbaseFeed(coinbase_sym,
+            ("Kraken",    lambda: _KrakenFeed(kraken_sym,
                                                self._on_tick, self._on_connect, self._on_fail)),
+            ("Coinbase",  lambda: _CoinbaseFeed(coinbase_sym,
+                                                self._on_tick, self._on_connect, self._on_fail)),
             ("CoinGecko", lambda: _CoinGeckoFeed(self.base_symbol,
                                                   self._on_tick, self._on_connect, self._on_fail)),
         ]
+        # Track consecutive failures per source to decide retry vs fallback
+        failures = {s[0]: 0 for s in sources}
+        KRAKEN_IDX = 0
 
         idx = 0
         while self._running:
@@ -270,15 +274,25 @@ class PriceFeed:
             if not got_tick:
                 feed.stop()
                 t.join(timeout=2)
+                failures[name] = failures.get(name, 0) + 1
                 idx += 1   # try next source
                 continue
 
-            # Source is live — wait for it to die
+            # Source delivered ticks — reset its failure count
+            failures[name] = 0
+
+            # Wait for source to die
             t.join()
 
             if self._running:
-                print(f"[PriceFeed] {name} disconnected, trying next source...")
-                idx += 1
+                # Always retry Kraken first after any fallback source dies
+                # (gives Kraken a chance to reconnect after a drop)
+                if idx % len(sources) != KRAKEN_IDX:
+                    print(f"[PriceFeed] {name} disconnected, retrying Kraken...")
+                    idx = KRAKEN_IDX
+                else:
+                    print(f"[PriceFeed] Kraken dropped, trying fallback...")
+                    idx += 1
 
     def start(self):
         self._running = True
