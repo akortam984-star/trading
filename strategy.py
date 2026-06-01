@@ -50,10 +50,14 @@ class StrategyConfig:
     volume_window: int = 60     # ticks to compute rolling avg volume
     volume_spike_ratio: float = 1.3  # current vol must be ≥ 1.3× avg
 
+    # Vertex freshness — how recently the vertex must have occurred
+    vertex_freshness: int = 6       # vertex must be within last N ticks of window
+
     # Risk exits (used by main loop, stored here for cohesion)
-    stop_loss_pct: float = 0.003    # -0.3% from entry → force sell
-    take_profit_pct: float = 0.005  # +0.5% from entry → force sell
-    max_hold_s: float = 90.0        # seconds before forced exit
+    stop_loss_pct: float = 0.003       # -0.3% from entry → hard stop
+    take_profit_pct: float = 0.005     # +0.5% from entry → hard target
+    trailing_stop_pct: float = 0.003   # drop X% from peak → exit (lets winners run)
+    max_hold_s: float = 90.0           # time cap — only fires when entry trend is bearish
 
 
 class ParabolaStrategy:
@@ -94,9 +98,11 @@ class ParabolaStrategy:
             return 0.0
         raw = [p["price"] for p in snapshot[-n:]]
         smoothed = self._smooth(raw)
+        mean_price = float(np.mean(smoothed)) or 1.0
         t = np.arange(len(smoothed), dtype=float)
         slope = float(np.polyfit(t, smoothed, 1)[0])
-        return slope
+        # Normalize to %/tick so threshold is price-level independent
+        return slope / mean_price
 
     def _volume_ok(self, snapshot: list[dict]) -> bool:
         if not self.cfg.use_volume:
@@ -180,22 +186,27 @@ class ParabolaStrategy:
         # ── Signal logic ────────────────────────────────────────────────
         if a > self.cfg.curvature_min:
             # Upward parabola → dip vertex → BUY
-            # Only buy if trend is not strongly bearish
             if trend_slope < -0.10:
                 return Signal.HOLD, {**info, "reason": "downtrend — skip dip buy"}
-            if t_vertex < n - 1:
+            # Vertex must have occurred recently — not a stale bottom from long ago
+            ticks_since_vertex = (n - 1) - t_vertex
+            info["ticks_since_vertex"] = ticks_since_vertex
+            if 0 < ticks_since_vertex <= self.cfg.vertex_freshness:
                 bounce = (current_price - vertex_price) / (vertex_price + 1e-12)
                 info["bounce"] = bounce
                 if bounce >= self.cfg.bounce_pct:
                     self._last_signal_ts = now
                     return Signal.BUY, {**info, "reason": "parabola dip confirmed"}
+            elif ticks_since_vertex > self.cfg.vertex_freshness:
+                return Signal.HOLD, {**info, "reason": f"stale vertex ({ticks_since_vertex:.1f} ticks ago)"}
 
         elif a < -self.cfg.curvature_min:
             # Downward parabola → peak vertex → SELL
-            # Only sell peak if trend is not strongly bullish
             if trend_slope > 0.10:
                 return Signal.HOLD, {**info, "reason": "uptrend — skip peak sell"}
-            if t_vertex < n - 1:
+            ticks_since_vertex = (n - 1) - t_vertex
+            info["ticks_since_vertex"] = ticks_since_vertex
+            if 0 < ticks_since_vertex <= self.cfg.vertex_freshness:
                 drop = (vertex_price - current_price) / (vertex_price + 1e-12)
                 info["drop"] = drop
                 if drop >= self.cfg.bounce_pct:

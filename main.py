@@ -75,11 +75,13 @@ def main():
     parser.add_argument("--min-r2", type=float, default=0.72)
     parser.add_argument("--bounce", type=float, default=0.0004)
     parser.add_argument("--stop-loss", type=float, default=0.003,
-                        help="Stop-loss fraction (default 0.003 = 0.3%%)")
+                        help="Hard stop from entry (default 0.003 = 0.3%%)")
     parser.add_argument("--take-profit", type=float, default=0.005,
-                        help="Take-profit fraction (default 0.005 = 0.5%%)")
+                        help="Hard target from entry (default 0.005 = 0.5%%)")
+    parser.add_argument("--trailing-stop", type=float, default=0.003,
+                        help="Exit if price drops X%% from peak since entry (default 0.003)")
     parser.add_argument("--max-hold", type=float, default=90.0,
-                        help="Max hold seconds before forced exit (default 90)")
+                        help="Time cap in seconds — only when entry trend is bearish (default 90)")
     parser.add_argument("--no-volume", action="store_true",
                         help="Disable volume confirmation filter")
     parser.add_argument("--volume-ratio", type=float, default=1.3,
@@ -96,6 +98,7 @@ def main():
         bounce_pct=args.bounce,
         stop_loss_pct=args.stop_loss,
         take_profit_pct=args.take_profit,
+        trailing_stop_pct=args.trailing_stop,
         max_hold_s=args.max_hold,
         use_volume=not args.no_volume,
         volume_spike_ratio=args.volume_ratio,
@@ -110,8 +113,8 @@ def main():
     print(f"  Symbol      : {symbol.upper()}")
     print(f"  Capital     : ${args.cash:.2f}")
     print(f"  Windows     : {args.window} (signal) / {args.long_window} (trend)")
-    print(f"  Stop-loss   : {args.stop_loss:.2%}  |  Take-profit: {args.take_profit:.2%}")
-    print(f"  Max hold    : {args.max_hold:.0f}s")
+    print(f"  Stop-loss   : {args.stop_loss:.2%}  |  Take-profit: {args.take_profit:.2%}  |  Trailing: {args.trailing_stop:.2%}")
+    print(f"  Max hold    : {args.max_hold:.0f}s (bearish entries only)")
     print(f"  Volume filt : {'ON (ratio=' + str(args.volume_ratio) + ')' if not args.no_volume else 'OFF'}")
     print(f"  Data        : data/trades.jsonl  |  data/summary.txt")
     print(f"{'=' * 60}{Style.RESET_ALL}\n")
@@ -158,10 +161,14 @@ def main():
         if not current_price or len(snapshot) < cfg.min_window:
             continue
 
+        # ── Update peak price for trailing stop ───────────────────────
+        portfolio.update_peak(symbol, current_price)
+
         # ── Risk exits (checked every tick, before new signals) ────────
         exit_reason = portfolio.check_exits(
             symbol, current_price, now,
-            cfg.stop_loss_pct, cfg.take_profit_pct, cfg.max_hold_s
+            cfg.stop_loss_pct, cfg.take_profit_pct,
+            cfg.trailing_stop_pct, cfg.max_hold_s
         )
         if exit_reason:
             trade = portfolio.sell(symbol, current_price, now, exit_reason=exit_reason)
@@ -173,6 +180,7 @@ def main():
         # ── Strategy signal ────────────────────────────────────────────
         sig, info = strategy.evaluate(snapshot, now)
         confidence = info.get("confidence", 1.0)
+        trend_slope = info.get("trend_slope", 0.0)
 
         if tick % 5 == 0:
             pos = portfolio.positions.get(symbol)
@@ -181,9 +189,12 @@ def main():
             upnl = portfolio.unrealized_pnl(symbol, current_price)
             ret = (tv - portfolio.initial_cash) / portfolio.initial_cash
             ts_str = datetime.now().strftime("%H:%M:%S")
-            trend = info.get("trend_slope", 0.0)
-            trend_arrow = "↑" if trend > 0.05 else "↓" if trend < -0.05 else "→"
-            holding_str = f"  {Fore.YELLOW}HOLDING{Style.RESET_ALL}" if holding else ""
+            trend_arrow = "↑" if trend_slope > 0.05 else "↓" if trend_slope < -0.05 else "→"
+            peak_str = ""
+            if holding and pos.peak_price > 0:
+                slide = (pos.peak_price - current_price) / pos.peak_price
+                peak_str = f"  peak=${pos.peak_price:.2f}(slide:{slide:.3%})"
+            holding_str = f"  {Fore.YELLOW}HOLDING{Style.RESET_ALL}{peak_str}" if holding else ""
             print(
                 f"[{ts_str}] {fmt_price(current_price)}  "
                 f"total=${tv:.2f} ({fmt_ret(ret)})  "
@@ -195,12 +206,14 @@ def main():
             )
 
         if sig == Signal.BUY:
-            trade = portfolio.buy(symbol, current_price, now, confidence=confidence)
+            trade = portfolio.buy(symbol, current_price, now,
+                                  confidence=confidence, trend_slope=trend_slope)
             if trade:
                 print_trade("BUY", symbol, current_price, trade.qty, trade.usd_value)
                 print(f"         confidence={confidence:.2f}  "
                       f"bounce={info.get('bounce', 0):.4%}  "
                       f"r²={info.get('r2', 0):.3f}  "
+                      f"vertex {info.get('ticks_since_vertex', 0):.1f} ticks ago  "
                       f"vol_ok={info.get('volume_ok', '?')}")
                 strategy.notify_trade(current_price)
 
